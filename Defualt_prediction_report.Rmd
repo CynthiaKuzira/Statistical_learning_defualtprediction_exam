@@ -1,0 +1,1290 @@
+---
+title: "Statistical Learning II Exam"
+subtitle: "Predicting Credit Card Default from Six-Month Repayment Histories"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    number_sections: true
+    latex_engine: pdflatex
+    highlight: tango
+fontsize: 10pt
+geometry: margin=1.8cm
+
+# Keep the main report concise; the full code is printed in the appendix.
+
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{amsmath}
+  - \usepackage{float}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, comment = "", fig.width = 6.6, fig.height = 3.3, fig.align = "center", out.width = "0.94\\linewidth")
+```
+
+\begin{center}
+\textbf{Group Members}
+
+\vspace{0.3cm}
+\renewcommand{\arraystretch}{1.6}
+\begin{tabular}{|c|p{5.5cm}|p{4.5cm}|p{3.5cm}|}
+\hline
+\textbf{No.} & \textbf{Name} & \textbf{Registration Number} & \textbf{Student No.} \\ \hline
+1 & Nabayima Fatuma & 2025/HD06/31632U & 2500713632\\ \hline
+2 & Kuzira Cynthia & 2025/HDO6/22010U & 2500722010\\ \hline
+
+\end{tabular}
+\end{center}
+
+\vspace{0.5cm}
+
+```{r packages, include=FALSE}
+
+# loading the necessary libraries
+
+library(tidyverse)
+library(tidymodels)
+library(knitr)
+library(readxl)
+library(dplyr)
+library(glmmTMB)    # mixed-effects logistic regression
+library(keras3)
+Sys.setenv(UV_HTTP_TIMEOUT = 600)   # give slow internet more time to download
+reticulate::py_require(c("tensorflow==2.16.*", "numpy<2"))
+library(keras3)
+theme_set(theme_minimal(base_size = 11))
+
+#setting seed for reproducibility
+set.seed(2026)
+```
+
+```{r, include=FALSE}
+# setting working directory
+
+setwd("C:/Users/USER/Desktop/School/Statistical learning exam")
+list.files("Data")
+```
+
+# Executive summary {-}
+
+This report develops models for predicting whether a credit card client will default on the October 2005 payment. The data contains 30,000 clients from the UCI Machine Learning Repository. Each client is followed monthly from April to September 2005, with repayment status, bill and payment amounts for every month, plus a demographic profile.
+
+We split the data by client, so all months of a client stay in the same set, and keep the test set untouched until the final comparison. Each model receives the history in a form that respects its time order. A mixed-effects logistic regression (GLMM) models monthly lateness with the previous month's state and a client random effect, and predicts October for a new client from that client's own history. An RBF support vector machine uses features that summarise each trajectory, such as its level, trend and how recently the client was late. Recurrent neural networks (GRU and LSTM) read the six months in order.
+
+The main finding is that the path of repayment matters, not only the last month. A one-layer GRU ranks clients best on the test set, ahead of the GLMM and the SVM, and its probabilities are well calibrated. Two clients in the same September state can have very different risk depending on how they got there. Interpretation uses permutation importance for the network and odds ratios from the GLMM. The model is suitable as an academic demonstration, but it should not be used in a different bank, country or time period without recalibration, fairness checks and monitoring.
+
+# Problem, Data and Preprocessing
+
+## (a) Problem formulation
+
+**Objective:** The objective is to estimate the probability that a credit card client defaults on the October 2005 payment, using the client's profile and the client's repayment history from April to September 2005.
+
+**Response:** The response variable is `default` and is binary (Yes = defaults in October, No = pays). There is one response per client, measured after the last month of history.
+
+**Predictors:** There are 8 predictors that we group in two groups. The data is longitudinal.
+
+- Time-invariant (measured once): credit limit `LIMIT_BAL`, and the demographics `SEX`, `EDUCATION`, `MARRIAGE` and `AGE`.
+- Time-varying (measured every month from April to September): repayment status `PAY_x`, bill amount `BILL_AMTx` and amount paid `PAY_AMTx`.
+
+The six monthly measurements of one client are repeated measures on the same person, so they are correlated. A client who was late in July is likely to be late in August. Treating the 18 monthly columns as 18 unrelated predictors ignores their time order and this correlation. We therefore model each client's history as a trajectory.
+
+**Aim:** Our primary aim is prediction. We want the best estimate of default risk for a new client whose six-month history is known.
+
+##  (b) Data source and structure
+
+```{r, include=FALSE}
+# Loading the dataset
+
+raw_data <- read_excel("Data/default of credit card clients.xls", skip = 1)
+
+```
+
+```{r, include=FALSE}
+#cleaning up the names
+
+raw_data <- raw_data %>%
+  rename(default = last_col())       # "default payment next month"
+if ("PAY_0" %in% names(raw_data)) raw_data <- raw_data %>%
+  rename(PAY_1 = PAY_0)             # PAY_0 is September, rename to match BILL_AMT1 and PAY_AMT1
+
+raw_data$default <- factor(raw_data$default, levels = c(1, 0), labels = c("Yes", "No"))
+```
+
+```{r, include=FALSE}
+# checking if it is loaded as a dataframe and getting the number of rows and columns
+
+class(raw_data)
+dim(raw_data)
+
+# ID is unique, so each row is one client
+n_distinct(raw_data$ID)
+
+#descriptive stat for default column
+table(raw_data$default)
+```
+
+```{r long-data, include=FALSE}
+# Reshaping the monthly columns to long format: one row per client per month.
+# Index 1 is September and index 6 is April, so month = 7 - index puts April first (month 1).
+
+panel <- raw_data %>%
+  select(ID, default, LIMIT_BAL, PAY_1:PAY_AMT6) %>%
+  pivot_longer(PAY_1:PAY_AMT6, names_to = c(".value", "index"),
+               names_pattern = "(PAY|BILL_AMT|PAY_AMT)_?(\\d)") %>%
+  transmute(ID, default, LIMIT_BAL,
+            month = 7 - as.numeric(index),
+            month_name = factor(month, levels = 1:6, labels = c("Apr", "May", "Jun", "Jul", "Aug", "Sep")),
+            status = PAY, bill = BILL_AMT, paid = PAY_AMT) %>%
+  arrange(ID, month)
+
+# Monthly derived variables.
+# The payment made in month t settles the bill of month t - 1, so the share repaid uses the previous bill.
+# When nothing was owed (previous bill zero or negative) the client is treated as fully paid (ratio 1).
+panel <- panel %>%
+  group_by(ID) %>%
+  mutate(late = as.numeric(status >= 1),
+         util = bill / LIMIT_BAL,
+         pay_ratio = if_else(lag(bill) > 0, pmin(paid / lag(bill), 2), 1),
+         log_paid = log1p(paid)) %>%
+  ungroup()
+
+dim(panel)
+head(panel, 6)
+```
+
+```{r var-types}
+
+var_types <- tribble(
+  ~Group,              ~Variables,                 ~`Stored as`,          ~`Statistical type`,
+  "Response",          "default",                  "factor",     "Binary (Yes/No)",
+  "Credit limit",      "LIMIT_BAL",                "numeric",               "Continuous (NT dollars)",
+  "Demographics",      "SEX, EDUCATION, MARRIAGE", "numeric codes",               "Nominal",
+  "Demographics",      "AGE",                      "numeric",               "Discrete (years)",
+  "Repayment status",  "PAY_1 to PAY_6",           "numeric", "Ordinal (-2 to 8)",
+  "Bill amounts",      "BILL_AMT1 to BILL_AMT6",   "numeric, Apr to Sep", "Continuous (NT dollars)",
+  "Payment amounts",   "PAY_AMT1 to PAY_AMT6",     "numeric", "Continuous (NT dollars)")
+kable(var_types, booktabs = TRUE, caption = "Variables, when they are measured and their types")
+```
+
+The data comes from the UCI Machine Learning Repository (Yeh and Lien, 2009). They cover clients of a Taiwanese bank, observed monthly from April to September 2005. The file has `r format(nrow(raw_data), big.mark = ",")` rows, one per client, with 23 predictors and one response. In long format this is a balanced panel of `r format(nrow(panel), big.mark = ",")` client-months (`r format(n_distinct(panel$ID), big.mark = ",")` clients $\times$ 6 months) with no gaps. All variables are stored as numbers, but `SEX`, `EDUCATION` and `MARRIAGE` are nominal codes and `PAY_x` is an ordered delay category.
+
+## (c) Exploratory data analysis
+
+```{r}
+
+n_missing <- sum(is.na(raw_data))
+n_duplicates <- sum(duplicated(select(raw_data, -ID)))
+default_rate <- mean(raw_data$default == "Yes")
+
+# Values that appear in the data but not in the documentation
+odd_codes <- tibble(
+  Variable = c("EDUCATION", "MARRIAGE", "PAY_1 to PAY_6", "PAY_1 to PAY_6", "BILL_AMT1 to BILL_AMT6"),
+  `Undocumented value` = c("0, 5, 6", "0", "-2", "0", "negative"),
+  `Clients affected` = c(
+    sum(raw_data$EDUCATION %in% c(0, 5, 6)),
+    sum(raw_data$MARRIAGE == 0),
+    sum(rowSums(select(raw_data, PAY_1:PAY_6) == -2) > 0),
+    sum(rowSums(select(raw_data, PAY_1:PAY_6) == 0) > 0),
+    sum(rowSums(select(raw_data, BILL_AMT1:BILL_AMT6) < 0) > 0)))
+kable(odd_codes, booktabs = TRUE, caption = "Values not described in the data documentation")
+```
+
+**Missing values and data quality.** There are `r n_missing` missing values and every client has all six months, so there is no dropout. Missingness is hidden in codes instead (Table 2). `EDUCATION` has codes 0, 5 and 6 and `MARRIAGE` has code 0, none of which are documented. They affect few clients, so we merge them into the existing "other" category. `PAY_x` takes the values -2 and 0. Discussions of the dataset describe these as "no credit used" and "revolving credit, minimum paid". They are valid states, so we keep them. Negative bills are credit balances from overpayment and are also valid. There are `r n_duplicates`. Clients with identical records can exist,and removing so few rows changes nothing,so we keep them.
+
+**Class balance.** `r round(100 * default_rate, 1)`% of clients default. A model that always predicts "No" would be `r round(100 * (1 - default_rate), 1)`% accurate and useless. This supports our choice of AUC and PR-AUC, and stratified sampling in every split.
+
+```{r eda-dist, fig.cap = "Distributions of credit limit, age, monthly utilisation (bill / limit) and monthly payment (all client-months)", fig.height = 2.6}
+
+# Plotting the distribution graphs. Monthly variables use all client-months from the long data
+
+bind_rows(
+  raw_data %>% transmute(variable = "LIMIT_BAL", value = LIMIT_BAL),
+  raw_data %>% transmute(variable = "AGE", value = AGE),
+  panel %>% transmute(variable = "Utilisation", value = util),
+  panel %>% transmute(variable = "Payment (NT$)", value = paid)) %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 50, fill = "grey40") +
+  facet_wrap(~ variable, scales = "free", nrow = 1) +
+  labs(x = NULL, y = "Count") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r eda-shape}
+# Exploratory data analysis distribution and shape for continous variables
+
+shape_table <- bind_rows(
+  raw_data %>% transmute(Variable = "LIMIT_BAL", value = LIMIT_BAL),
+  raw_data %>% transmute(Variable = "AGE", value = AGE),
+  panel %>% transmute(Variable = "Bill", value = bill),
+  panel %>% transmute(Variable = "Payment", value = paid),
+  panel %>% transmute(Variable = "Utilisation", value = util)) %>%
+  mutate(Variable = factor(Variable, levels = c("LIMIT_BAL", "AGE", "Bill", "Payment", "Utilisation"))) %>%
+  group_by(Variable) %>%
+  summarise(Median = median(value),
+            Maximum = max(value),
+            Skewness = mean((value - mean(value))^3) / sd(value)^3,
+            `IQR outliers (%)` = 100 * mean(value < quantile(value, 0.25) - 1.5 * IQR(value) |
+                                            value > quantile(value, 0.75) + 1.5 * IQR(value)))
+kable(shape_table, booktabs = TRUE, digits = c(0, 2, 2, 2, 1), format.args = list(big.mark = ",",drop0trailing = TRUE),
+      caption = "Shape and outliers of the continuous variables (monthly variables pooled over client-months)")
+```
+
+**Distributions and outliers.** Credit limits, bills and payments are strongly right-skewed (Figure 1, Table 3). Payments are the most extreme, with skewness near `r round(shape_table$Skewness[shape_table$Variable == "Payment"], 0)`, and the IQR rule flags `r round(shape_table[["IQR outliers (%)"]][shape_table$Variable == "Payment"], 0)`% of monthly payments as outliers. However, these are genuine large transactions in a heavy-tailed variable. Removing or capping them would discard useful information about wealthier clients. We therefore use a log transformation to reduce their influence. Dividing the bill by the credit limit gives utilisation, which is less skewed and allows comparison across clients. Age ranges from 21 to 79, with no impossible values.
+
+```{r eda-traj, fig.cap = "Mean monthly trajectories by October outcome (left to right: share of clients late (status 1 or more), share of the previous bill repaid, utilisation = bill / limit)", fig.height = 2.6}
+
+# Mean trajectory of each monthly variable, separately for defaulters and non-defaulters
+
+panel %>%
+  group_by(month_name, default) %>%
+  summarise(`Share late` = mean(late),
+            `Utilisation` = mean(util),
+            `Share of bill repaid` = mean(pay_ratio, na.rm = TRUE), .groups = "drop") %>%
+  pivot_longer(-c(month_name, default), names_to = "variable", values_to = "value") %>%
+  ggplot(aes(month_name, value, group = default, linetype = default)) +
+  geom_line() +
+  geom_point(size = 1) +
+  facet_wrap(~ variable, scales = "free_y", nrow = 1) +
+  labs(x = NULL, y = NULL, linetype = "Default in October")
+```
+
+**Trajectories.** Figure 2 shows that defaulters and non-defaulters differ in every month, not only in September. Defaulters are more frequently late, have higher credit utilisation and repay a smaller share of their previous bill. The gap in lateness widens towards September (part of the September jump is a coding change, discussed below). This suggests that payment history provides information beyond the most recent month, and that changes over time matter as much as the levels.
+
+```{r eda-status}
+# Share of clients in each repayment state, month by month
+
+status_table <- panel %>%
+  mutate(state = cut(status, c(-Inf, -1, 0, 1, Inf),
+                     labels = c("Paid or no use (-2, -1)", "Revolving (0)", "1 month late", "2+ months late"))) %>%
+  count(month_name, state, .drop = FALSE) %>%
+  group_by(month_name) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  select(-n) %>%
+  pivot_wider(names_from = month_name, values_from = pct)
+kable(status_table, booktabs = TRUE, digits = 1, col.names = c("State", levels(panel$month_name)),
+      caption = "Percentage of clients in each repayment state by month")
+```
+
+Table 4 shows that "1 month late" almost never occurs from April to August (`r sum(raw_data$PAY_2 == 1)` clients in August) but covers `r round(100 * mean(raw_data$PAY_1 == 1), 0)`% of clients in September. Clients do not suddenly become late for exactly one month. It is more likely that the bank recorded the status differently in September. A cross-sectional model hides this. In a longitudinal model we deal with it by using a single "late" indicator (status $\geq$ 1) and a separate effect for each month.
+
+```{r eda-transitions}
+# Month-to-month transitions between repayment states, pooled over all pairs of consecutive months
+
+transitions <- panel %>%
+  mutate(state = cut(status, c(-Inf, -1, 0, Inf), labels = c("Paid or no use", "Revolving", "Late"))) %>%
+  group_by(ID) %>%
+  mutate(previous = lag(state)) %>%
+  ungroup() %>%
+  filter(!is.na(previous)) %>%
+  count(previous, state) %>%
+  group_by(previous) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  select(-n) %>%
+  pivot_wider(names_from = state, values_from = pct) %>%
+  rename(`Previous month` = previous)
+
+# Correlation of the late indicator between months that are k months apart
+late_wide <- raw_data %>% transmute(across(PAY_6:PAY_1, ~ as.numeric(.x >= 1)))
+late_cor <- cor(late_wide)
+lag_cor <- tibble(lag = 1:5,
+                  correlation = c(mean(diag(late_cor[-1, -6])), mean(diag(late_cor[-(1:2), -(5:6)])),
+                                  mean(diag(late_cor[-(1:3), -(4:6)])), mean(diag(late_cor[-(1:4), -(3:6)])),
+                                  late_cor[6, 1]))
+
+kable(transitions, booktabs = TRUE, digits = 1,
+      caption = "Transition percentages from the previous month's state (rows) to the current state (columns)")
+```
+
+**Patterns in repayment behaviour.** Repayment states are sticky (Table 5). A client who is late stays late the next month `r round(transitions$Late[transitions[[1]] == "Late"], 0)`% of the time, against `r round(transitions$Late[transitions[[1]] == "Revolving"], 0)`% for a client who was revolving. The correlation of the late indicator between two months falls from `r round(lag_cor$correlation[1], 2)` one month apart to `r round(lag_cor$correlation[3], 2)` three months apart, but then levels off at `r round(lag_cor$correlation[5], 2)` five months apart. If payment status depended only on the previous month, the correlation would continue declining towards zero. The plateau suggests a stable client-level tendency to pay late, alongside month-to-month persistence. A mixed model with a lagged state and a client random effect captures both patterns.
+
+```{r eda-pay, fig.cap = "Default rate by repayment status in each month (categories with at least 30 clients)", fig.height = 2.8}
+
+# here we select only the status codes
+
+panel %>%
+  group_by(month_name, status) %>%
+  summarise(n = n(), rate = mean(default == "Yes"), .groups = "drop") %>%
+  filter(n >= 30) %>%
+  ggplot(aes(status, rate, colour = month_name)) +
+  geom_line() +
+  geom_point(size = 1) +
+  scale_x_continuous(breaks = -2:8) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Repayment status (-2 no use, -1 paid in full, 0 revolving, k = k months late)",
+       y = "Default rate", colour = NULL)
+
+```
+
+**Relationships with the response.** Repayment status has the strongest relationship with default (Figure 3). Clients who paid in full, revolved or did not use the card have default rates of 13 to 20%. Default jumps to about 35% after one month's delay and to around 70% after two months. The curves for older months sit below the September curve, so recent behaviour matters most, but older months still separate the groups. Defaulters have lower credit limits (median NT\$`r format(median(raw_data$LIMIT_BAL[raw_data$default == "Yes"]), big.mark = ",")` against NT\$`r format(median(raw_data$LIMIT_BAL[raw_data$default == "No"]), big.mark = ",")`). This probably reflects the bank's own risk assessment when it set the limit. Demographic differences are small. Men default slightly more often than women (`r round(100 * mean(raw_data$default[raw_data$SEX == 1] == "Yes"), 1)`% against `r round(100 * mean(raw_data$default[raw_data$SEX == 2] == "Yes"), 1)`%).
+
+## (d) preprocessing
+
+```{r clean, include=FALSE}
+
+# Deterministic recoding: applies the same rule to every row and learns nothing from the data,
+# so it can be done before the split without leakage
+credit <- raw_data %>%
+  mutate(
+    EDUCATION = if_else(EDUCATION %in% c(0, 4, 5, 6), 4, EDUCATION),
+    MARRIAGE  = if_else(MARRIAGE == 0, 3, MARRIAGE),
+    SEX       = factor(SEX, levels = c(1, 2), labels = c("Male", "Female")),
+    EDUCATION = factor(EDUCATION, levels = 1:4, labels = c("Graduate school", "University", "High school", "Other")),
+    MARRIAGE  = factor(MARRIAGE, levels = 1:3, labels = c("Married", "Single", "Other")))
+```
+
+```{r split, include=FALSE}
+# The split is made on clients (one row per client), so all six months of a client
+# fall in the same set. Splitting the long data by row would put some months of a client
+# in training and others in test, which leaks information.
+
+set.seed(2026)
+data_split <- initial_split(credit, prop = 0.8, strata = default)
+train_data <- training(data_split)
+test_data  <- testing(data_split)
+
+# 5-fold stratified cross-validation on the training clients for tuning the SVM
+folds <- vfold_cv(train_data, v = 5, strata = default)
+
+# Inner train/validation split of the training clients, used for the GLMM and the recurrent
+# networks (epoch-level monitoring) and for the complexity experiments
+inner_split <- initial_split(train_data, prop = 0.8, strata = default)
+train_inner <- training(inner_split)
+valid_inner <- testing(inner_split)
+
+# no client appears in two sets
+length(intersect(train_data$ID, test_data$ID))
+length(intersect(train_inner$ID, valid_inner$ID))
+```
+
+```{r person-period, include=FALSE}
+# Data for the GLMM (person-period format).
+# Each client contributes one row for each of June to September, with outcome "late this month",
+# and one row for October, with outcome "default". Predictors on each row come from the month before,
+# so they are known at the time of prediction. April's late indicator is kept as the initial condition.
+
+person_period <- panel %>%
+  group_by(ID) %>%
+  mutate(lag_state = lag(cut(status, c(-Inf, -1, 0, Inf), labels = c("Paid or no use", "Revolving", "Late"))),
+         lag_sev = lag(pmax(status, 0)),           # months late in the previous month (0 if not late)
+         lag_util = lag(util),
+         lag_ratio = lag(pay_ratio),
+         init_late = first(late)) %>%
+  filter(month >= 3) %>%
+  ungroup() %>%
+  select(ID, month, y = late, lag_state, lag_sev, lag_util, lag_ratio, init_late)
+
+october_rows <- panel %>%
+  filter(month == 6) %>%
+  transmute(ID, month = 7, y = as.numeric(default == "Yes"),
+            lag_state = cut(status, c(-Inf, -1, 0, Inf), labels = c("Paid or no use", "Revolving", "Late")),
+            lag_sev = pmax(status, 0), lag_util = util, lag_ratio = pay_ratio) %>%
+  left_join(panel %>% filter(month == 1) %>% transmute(ID, init_late = late), by = "ID")
+
+person_period <- bind_rows(person_period, october_rows) %>%
+  left_join(credit %>% select(ID, LIMIT_BAL, AGE, SEX, EDUCATION, MARRIAGE), by = "ID") %>%
+  mutate(occasion = factor(month, levels = 3:7, labels = c("Jun", "Jul", "Aug", "Sep", "Oct")),
+         oct = as.numeric(month == 7),
+         lag_revolving = as.numeric(lag_state == "Revolving"),
+         lag_late = as.numeric(lag_state == "Late"),
+         log_limit = log(LIMIT_BAL)) %>%
+  arrange(ID, month)
+
+# Standardise the continuous predictors with means and SDs from the inner training clients only
+glmm_scale <- person_period %>%
+  filter(ID %in% train_inner$ID) %>%
+  summarise(util_m = mean(lag_util), util_s = sd(lag_util), ratio_m = mean(lag_ratio), ratio_s = sd(lag_ratio),
+            limit_m = mean(log_limit), limit_s = sd(log_limit), age_m = mean(AGE), age_s = sd(AGE))
+
+person_period <- person_period %>%
+  mutate(lag_util = (lag_util - glmm_scale$util_m) / glmm_scale$util_s,
+         lag_ratio = (lag_ratio - glmm_scale$ratio_m) / glmm_scale$ratio_s,
+         log_limit = (log_limit - glmm_scale$limit_m) / glmm_scale$limit_s,
+         AGE = (AGE - glmm_scale$age_m) / glmm_scale$age_s)
+```
+
+```{r trajectory-features, include=FALSE}
+# Data for the SVM: one row per client with features that summarise each trajectory.
+# Slopes are least-squares slopes over the six months (time centred at 3.5, sum of squares 17.5).
+# Every feature uses only that client's own history, so nothing is learned from other clients.
+
+trajectory <- credit %>%
+  transmute(ID, default, LIMIT_BAL, AGE, SEX, EDUCATION, MARRIAGE,
+    status_last = PAY_1,
+    status_prev = PAY_2,
+    status_max = pmax(PAY_1, PAY_2, PAY_3, PAY_4, PAY_5, PAY_6),
+    status_mean = (PAY_1 + PAY_2 + PAY_3 + PAY_4 + PAY_5 + PAY_6) / 6,
+    status_slope = (2.5 * PAY_1 + 1.5 * PAY_2 + 0.5 * PAY_3 - 0.5 * PAY_4 - 1.5 * PAY_5 - 2.5 * PAY_6) / 17.5,
+    months_late = (PAY_1 >= 1) + (PAY_2 >= 1) + (PAY_3 >= 1) + (PAY_4 >= 1) + (PAY_5 >= 1) + (PAY_6 >= 1),
+    months_since_late = case_when(PAY_1 >= 1 ~ 0, PAY_2 >= 1 ~ 1, PAY_3 >= 1 ~ 2, PAY_4 >= 1 ~ 3,
+                                  PAY_5 >= 1 ~ 4, PAY_6 >= 1 ~ 5, TRUE ~ 6),
+    months_nouse = (PAY_1 == -2) + (PAY_2 == -2) + (PAY_3 == -2) + (PAY_4 == -2) + (PAY_5 == -2) + (PAY_6 == -2),
+    util_last = BILL_AMT1 / LIMIT_BAL,
+    util_mean = (BILL_AMT1 + BILL_AMT2 + BILL_AMT3 + BILL_AMT4 + BILL_AMT5 + BILL_AMT6) / (6 * LIMIT_BAL),
+    util_slope = (2.5 * BILL_AMT1 + 1.5 * BILL_AMT2 + 0.5 * BILL_AMT3 - 0.5 * BILL_AMT4 - 1.5 * BILL_AMT5 -
+                    2.5 * BILL_AMT6) / (17.5 * LIMIT_BAL),
+    ratio_last = if_else(BILL_AMT2 > 0, pmin(PAY_AMT1 / BILL_AMT2, 2), 1),
+    ratio_mean = (if_else(BILL_AMT2 > 0, pmin(PAY_AMT1 / BILL_AMT2, 2), 1) + if_else(BILL_AMT3 > 0, pmin(PAY_AMT2 / BILL_AMT3, 2), 1) +
+                  if_else(BILL_AMT4 > 0, pmin(PAY_AMT3 / BILL_AMT4, 2), 1) + if_else(BILL_AMT5 > 0, pmin(PAY_AMT4 / BILL_AMT5, 2), 1) +
+                  if_else(BILL_AMT6 > 0, pmin(PAY_AMT5 / BILL_AMT6, 2), 1)) / 5,
+    log_paid_last = log1p(PAY_AMT1),
+    log_paid_mean = log1p((PAY_AMT1 + PAY_AMT2 + PAY_AMT3 + PAY_AMT4 + PAY_AMT5 + PAY_AMT6) / 6))
+
+traj_train <- trajectory %>% filter(ID %in% train_data$ID)
+traj_test  <- trajectory %>% filter(ID %in% test_data$ID)
+
+# Recipe: log credit limit, dummy-code, then standardise with training means and SDs
+svm_rec <- recipe(default ~ ., data = traj_train) %>%
+  update_role(ID, new_role = "id") %>%
+  step_log(LIMIT_BAL) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+```
+
+```{r sequences, include=FALSE}
+# Data for the recurrent networks: a 3-D array (clients x 6 months x 4 monthly inputs),
+# ordered from April to September, plus a matrix of time-invariant inputs.
+
+seq_vars <- c("status", "late", "util", "log_paid")
+
+# Standardise each monthly input with the mean and SD over the inner training clients' months
+seq_scale <- panel %>%
+  filter(ID %in% train_inner$ID) %>%
+  summarise(across(all_of(seq_vars), list(m = mean, s = sd)))
+
+panel_scaled <- panel
+for (v in seq_vars) {
+  panel_scaled[[v]] <- (panel[[v]] - seq_scale[[paste0(v, "_m")]]) / seq_scale[[paste0(v, "_s")]]
+}
+
+# panel is sorted by client then month, so filling the array this way gives x_seq[client, month, variable]
+x_seq <- aperm(array(t(as.matrix(panel_scaled[, seq_vars])), dim = c(4, 6, nrow(credit))), c(3, 2, 1))
+seq_ids <- unique(panel_scaled$ID)
+
+static_rec <- recipe(default ~ LIMIT_BAL + AGE + SEX + EDUCATION + MARRIAGE, data = train_inner) %>%
+  step_log(LIMIT_BAL) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  prep()
+x_static <- bake(static_rec, new_data = credit, all_predictors(), composition = "matrix")
+
+# Row positions of each set in the arrays (x_static rows follow credit, which is sorted by ID like seq_ids)
+rows_train <- match(train_inner$ID, seq_ids)
+rows_valid <- match(valid_inner$ID, seq_ids)
+rows_test  <- match(test_data$ID, seq_ids)
+y_train <- as.numeric(train_inner$default == "Yes")
+y_valid <- as.numeric(valid_inner$default == "Yes")
+
+# check: client 1's history in the array matches the raw data (April to September)
+round(x_seq[1, , 1] * seq_scale$status_s + seq_scale$status_m)
+unlist(raw_data[1, c("PAY_6", "PAY_5", "PAY_4", "PAY_3", "PAY_2", "PAY_1")])
+```
+
+Stratified sampling gives `r format(nrow(train_data), big.mark = ",")` training and `r format(nrow(test_data), big.mark = ",")` test clients with the same default rate. The split is made on clients, so all six months of a client stay in the same set. The choices are as follows.
+
+- **Missing values.** None to impute. Undocumented codes are recoded as described in 1(c). This is a fixed rule applied to each row, so it can safely be done before the split.
+- **Outliers.** We keep them because they are genuine observations. We use utilisation (bill over limit) instead of the raw bill, a log transform for payments and limits, and cap the share of the previous bill repaid at 2. This stops a few large values from dominating the SVM's distances and from slowing network training.
+- **Encoding.** `SEX`, `EDUCATION` and `MARRIAGE` are dummy-coded. Because of the September coding change, the GLMM uses the previous month's state (paid or no use, revolving, late) and the number of months late, and the networks receive both the status code and a late indicator.
+- **Longitudinal representation.** Each model receives the history in the form that suits it. The GLMM uses a person-period file with one row per client per month and a client identifier. The SVM needs one fixed-length vector per client, so we summarise each trajectory by its level, last value, maximum, slope and recency of delay. The recurrent networks read the six months in order as a sequence.
+- **Scaling.** Continuous inputs are standardised with means and standard deviations from the training clients only. The RBF kernel and gradient-based training need inputs on a common scale.
+- **Class imbalance.** We do not resample or reweight the data, because calibrated probabilities are part of our aim. We instead use AUC and PR-AUC and choose the decision threshold on training data.
+
+The SVM uses `r ncol(bake(prep(svm_rec), new_data = NULL)) - 2` features per client. The networks use a sequence of 6 months $\times$ `r length(seq_vars)` inputs and `r ncol(x_static)` static inputs.
+
+# Model Development
+
+## (a) Statistical learning method: mixed-effects logistic regression (GLMM)
+
+```{r glmm, cache = TRUE, include=FALSE}
+glmm_formula <- y ~ occasion + lag_revolving + lag_late + lag_sev + lag_util + lag_ratio +
+  oct:(lag_revolving + lag_late + lag_sev + lag_util + lag_ratio) +
+  init_late + log_limit + AGE + SEX + EDUCATION + MARRIAGE + (1 | ID)
+
+pp_train <- person_period %>% filter(ID %in% train_inner$ID)
+
+t0 <- Sys.time()
+glmm_fit <- glmmTMB(glmm_formula, data = pp_train, family = binomial)
+glmm_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+
+# Same fixed effects without the client random effect (ordinary pooled logistic regression),
+# which wrongly treats a client's months as independent
+pooled_fit <- glm(y ~ occasion + lag_revolving + lag_late + lag_sev + lag_util + lag_ratio +
+                    oct:(lag_revolving + lag_late + lag_sev + lag_util + lag_ratio) +
+                    init_late + log_limit + AGE + SEX + EDUCATION + MARRIAGE,
+                  data = pp_train, family = binomial)
+
+summary(glmm_fit)
+```
+
+```{r glmm-predict, include=FALSE}
+# Dynamic prediction for clients not used in fitting (validation and test clients).
+# Step 1: fixed-effect linear predictor for every row.
+pp_new <- person_period %>% filter(!ID %in% train_inner$ID)
+glmm_beta <- fixef(glmm_fit)$cond
+X_new <- model.matrix(~ occasion + lag_revolving + lag_late + lag_sev + lag_util + lag_ratio +
+                        oct:(lag_revolving + lag_late + lag_sev + lag_util + lag_ratio) +
+                        init_late + log_limit + AGE + SEX + EDUCATION + MARRIAGE, data = pp_new)
+pp_new$eta <- as.vector(X_new[, names(glmm_beta)] %*% glmm_beta)
+
+# Step 2: estimate each client's random intercept from the June to September rows only
+# (empirical Bayes, the mode of b given the client's history), by Newton-Raphson for all clients at once
+sigma2_b <- VarCorr(glmm_fit)$cond$ID[1, 1]
+history <- pp_new %>% filter(month <= 6)
+eta_hist <- matrix(history$eta, ncol = 4, byrow = TRUE)
+y_hist <- matrix(history$y, ncol = 4, byrow = TRUE)
+
+b_hat <- rep(0, nrow(eta_hist))
+for (iter in 1:25) {
+  p <- plogis(eta_hist + b_hat)
+  gradient <- rowSums(y_hist - p) - b_hat / sigma2_b
+  information <- rowSums(p * (1 - p)) + 1 / sigma2_b
+  b_hat <- b_hat + gradient / information
+}
+b_var <- 1 / information      # approximate posterior variance of b
+
+# Step 3: October probability, averaging over the uncertainty in b (logistic-normal approximation)
+glmm_new <- pp_new %>%
+  filter(month == 7) %>%
+  mutate(b_hat = b_hat, .pred_Yes = plogis((eta + b_hat) / sqrt(1 + pi^2 * b_var / 8)),
+         pooled = predict(pooled_fit, newdata = pp_new %>% filter(month == 7), type = "response")) %>%
+  left_join(credit %>% select(ID, default), by = "ID")
+
+glmm_valid <- glmm_new %>% filter(ID %in% valid_inner$ID)
+glmm_test  <- glmm_new %>% filter(ID %in% test_data$ID)
+
+sd_b <- sqrt(sigma2_b)
+# odds ratio for being two months late last month (the most common late status) against paying in full
+or_late2 <- exp(glmm_beta["lag_late"] + 2 * glmm_beta["lag_sev"])
+icc <- sigma2_b / (sigma2_b + pi^2 / 3)    # latent-scale intraclass correlation
+```
+
+```{r glmm-table}
+glmm_or <- summary(glmm_fit)$coefficients$cond %>%
+  as.data.frame() %>%
+  rownames_to_column("term") %>%
+  filter(term %in% c("lag_revolving", "lag_late", "lag_sev", "lag_util", "lag_ratio", "init_late",
+                     "log_limit", "SEXFemale", "lag_late:oct", "lag_sev:oct")) %>%
+  transmute(Term = term, Estimate, SE = `Std. Error`, `Odds ratio` = exp(Estimate),
+            `95% CI` = paste0(sprintf("%.2f", exp(Estimate - 1.96 * `Std. Error`)), " to ",
+                              sprintf("%.2f", exp(Estimate + 1.96 * `Std. Error`))))
+kable(glmm_or, booktabs = TRUE, digits = 3,
+      caption = "Selected GLMM fixed effects (continuous predictors standardised; :oct terms are the extra effect for October)")
+```
+
+**Principle.** A generalised linear mixed model (GLMM) extends logistic regression to repeated measures by adding a random effect for each client. We stack the monthly outcomes "late in month $t$" for June to September with the October default into one binary outcome $y_{it}$ for client $i$ at occasion $t$, and fit
+
+$$\text{logit}\,P(y_{it} = 1 \mid b_i) = \alpha_t + \mathbf{x}_{i,t-1}^\top\boldsymbol\beta + \mathbf{z}_i^\top\boldsymbol\gamma + b_i, \qquad b_i \sim N(0, \sigma_b^2).$$
+
+Here $\alpha_t$ is a separate intercept for each month, $\mathbf{x}_{i,t-1}$ holds the previous month's state, months late, utilisation and share repaid, and $\mathbf{z}_i$ holds the static profile and April's late indicator. The previous state captures persistence from one month to the next. The random intercept $b_i$ captures a client's stable tendency to be late that the predictors do not explain, and it is what makes the months of one client correlated. October gets its own slopes for the lagged predictors (the `:oct` terms) because default is a different event from being late. Including April's state follows Wooldridge (2005) for the initial-conditions problem, so that $b_i$ is not confused with where the client started.
+
+**Prediction for a new client.** The fixed effects $\hat{\boldsymbol\beta}$ and $\hat\sigma_b$ are learned on training clients. For a new client we estimate $b_i$ from that client's own June to September outcomes (the empirical Bayes estimate, found by Newton-Raphson), and then predict October. A client who was late more often than the fixed effects expect gets a positive $\hat b_i$ and a higher October risk. Since $b_i$ is only estimated from four months, we average over its uncertainty with the logistic-normal approximation $P \approx \text{logit}^{-1}\{(\hat\eta + \hat b_i)/\sqrt{1 + \pi^2 v_i/8}\}$, where $v_i$ is the posterior variance. This is dynamic prediction in the sense of Rizopoulos (2011).
+
+**Assumptions**
+
+- Conditional on $b_i$ and the predictors, a client's monthly outcomes are independent (first-order dependence through the lagged state).
+- The log-odds are linear in the predictors, and $b_i$ is normal with constant variance and independent of the predictors.
+- Clients are independent of each other.
+
+We fitted the model by Laplace-approximated maximum likelihood with `glmmTMB` on the `r format(nrow(train_inner), big.mark = ",")` inner training clients (`r format(nrow(pp_train), big.mark = ",")` client-months). The estimated random-intercept SD is $\hat\sigma_b$ = `r round(sd_b, 2)`, a latent intraclass correlation of `r round(icc, 2)`. Two clients with identical observed predictors can therefore differ by a factor of `r round(exp(2 * sd_b), 1)` in their odds of being late (the ratio between $\pm 1$ SD of $b_i$). A client who was two months late last month has about `r round(or_late2, 0)` times the odds of being late this month of a client who paid in full (Table 6).
+
+## (b) Support vector machine
+
+```{r svm, cache = TRUE, include=FALSE}
+# Kernel SVM training scales between O(n^2) and O(n^3), so tuning uses a stratified subsample
+set.seed(2026)
+svm_split <- initial_split(traj_train, prop = 5000 / nrow(traj_train), strata = default)
+svm_sub <- training(svm_split)
+svm_folds <- vfold_cv(svm_sub, v = 5, strata = default)
+
+svm_spec <- svm_rbf(cost = tune(), rbf_sigma = tune()) %>%
+  set_engine("kernlab") %>%       # parsnip turns on Platt scaling for class probabilities
+  set_mode("classification")
+
+svm_wf <- workflow() %>%
+  add_recipe(svm_rec) %>%
+  add_model(svm_spec)
+
+credit_metrics <- metric_set(roc_auc, pr_auc, mn_log_loss)
+
+# A first grid (C from 2^-5 to 2, sigma from 0.001 to 0.1) put the best AUC at the smallest C,
+# so the grid is extended to smaller costs: C from 2^-8 to 2
+svm_grid <- grid_regular(cost(range = c(-8, 1)), rbf_sigma(range = c(-3, -1)), levels = c(4, 3))
+
+t0 <- Sys.time()
+svm_res <- tune_grid(svm_wf, resamples = svm_folds, grid = svm_grid,
+                     metrics = credit_metrics, control = control_grid(save_pred = TRUE))
+svm_best <- select_best(svm_res, metric = "roc_auc")
+# Final SVM is refitted on the full training set
+svm_fit <- fit(finalize_workflow(svm_wf, svm_best), data = traj_train)
+svm_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+
+n_sv <- kernlab::nSV(extract_fit_engine(svm_fit))
+svm_cv_auc <- show_best(svm_res, metric = "roc_auc", n = 1)$mean
+```
+
+**Kernel choice.** We used the radial basis function (RBF) kernel $K(x, x') = \exp(-\sigma\lVert x - x'\rVert^2)$. The EDA showed a step in risk between one and two months late and a strong interaction between how late a client is and how recently. A linear kernel cannot draw such curved boundaries. With a small $\sigma$ the RBF kernel behaves almost linearly, so tuning $\sigma$ lets the data decide how much curvature is needed.
+
+**Tuning.** We tuned the cost $C$ and kernel width $\sigma$ on a 4 $\times$ 3 grid by 5-fold cross-validation (Figure 4). A first grid ($C$ from $2^{-5}$ to 2) put the best AUC at its smallest cost, so we extended it down to $2^{-8}$. The best value now lies inside the grid, and CV AUC changes little across the grid (`r sprintf("%.3f", min(collect_metrics(svm_res) %>% filter(.metric == "roc_auc") %>% pull(mean)))` to `r sprintf("%.3f", svm_cv_auc)`). Since kernel SVM training time grows between quadratically and cubically with $n$, we tuned on a stratified subsample of 5,000 training clients and refitted the chosen model ($C$ = `r signif(svm_best$cost, 3)`, $\sigma$ = `r signif(svm_best$rbf_sigma, 3)`) on all training clients.
+
+**Margin and support vectors.** The SVM finds the boundary with the widest margin between the classes. The classes overlap a lot, so we use a soft margin. Some points may fall inside the margin or on the wrong side, with a penalty set by $C$. A small $C$ allows more violations and gives a wider, smoother margin (higher bias, lower variance). A large $C$ narrows the margin to fit the training data closely (lower bias, higher variance). Only the support vectors, the points on or inside the margin, determine the boundary. The final model uses `r format(n_sv, big.mark = ",")` support vectors (`r round(100 * n_sv / nrow(traj_train), 0)`% of training clients). This high share reflects the overlap between the classes and makes prediction slow, since each new client is compared with every support vector. SVM outputs are distances from the boundary, so probabilities come from Platt scaling, a logistic model fitted to the SVM scores.
+
+```{r svm-plot, fig.cap = "SVM: cross-validated AUC across cost and kernel width", fig.height = 2.2}
+collect_metrics(svm_res) %>%
+  filter(.metric == "roc_auc") %>%
+  ggplot(aes(factor(signif(cost, 3)), factor(rbf_sigma), fill = mean)) +
+  geom_tile() +
+  geom_text(aes(label = round(mean, 3)), size = 3) +
+  scale_fill_gradient(low = "grey90", high = "grey40") +
+  labs(x = "Cost (C)", y = "Kernel width (sigma)", fill = "CV AUC")
+```
+
+## (c) Deep neural network: recurrent networks (GRU and LSTM)
+
+```{r rnn, include=FALSE}
+rnn_models <- list()
+rnn_histories <- list()
+rnn_results <- tibble()
+
+t0 <- Sys.time()
+# Two recurrent cells and one to three stacked recurrent layers: six networks
+for (cell in c("GRU", "LSTM")) {
+  for (n_layers in 1:3) {
+    set_random_seed(2026)
+    seq_input <- keras_input(shape = c(6, length(seq_vars)), name = "history")
+    static_input <- keras_input(shape = ncol(x_static), name = "profile")
+
+    # Recurrent branch: every layer but the last passes its whole sequence to the next layer
+    h <- seq_input
+    for (i in 1:n_layers) {
+      if (cell == "GRU") {
+        h <- h %>% layer_gru(units = 32, return_sequences = i < n_layers, dropout = 0.1, name = paste0("recurrent_", i))
+      } else {
+        h <- h %>% layer_lstm(units = 32, return_sequences = i < n_layers, dropout = 0.1, name = paste0("recurrent_", i))
+      }
+    }
+
+    # Static branch, then the two branches are joined
+    s <- static_input %>% layer_dense(units = 16, activation = "relu", name = "profile_dense")
+    output <- layer_concatenate(list(h, s)) %>%
+      layer_dense(units = 16, activation = "relu", kernel_regularizer = regularizer_l2(1e-4), name = "joint_dense") %>%
+      layer_dropout(rate = 0.2) %>%
+      layer_dense(units = 1, activation = "sigmoid", name = "output")
+    model <- keras_model(inputs = list(seq_input, static_input), outputs = output)
+
+    model %>% compile(optimizer = optimizer_adam(learning_rate = 1e-3),
+                      loss = "binary_crossentropy",
+                      metrics = list(metric_auc(name = "auc")))
+
+    history <- model %>% fit(
+      list(x_seq[rows_train, , ], x_static[rows_train, ]), y_train,
+      epochs = 100, batch_size = 256,
+      validation_data = list(list(x_seq[rows_valid, , ], x_static[rows_valid, ]), y_valid),
+      callbacks = list(callback_early_stopping(monitor = "val_auc", mode = "max",
+                                               patience = 10, restore_best_weights = TRUE)),
+      verbose = 0)
+
+    # Training AUC is recomputed in prediction mode (no dropout) so it is comparable with validation AUC
+    rnn_results <- bind_rows(rnn_results, tibble(
+      cell = cell,
+      layers = n_layers,
+      parameters = count_params(model),
+      best_epoch = which.max(history$metrics$val_auc),
+      train_auc = roc_auc_vec(train_inner$default,
+                              as.vector(predict(model, list(x_seq[rows_train, , ], x_static[rows_train, ]), verbose = 0))),
+      val_auc = roc_auc_vec(valid_inner$default,
+                            as.vector(predict(model, list(x_seq[rows_valid, , ], x_static[rows_valid, ]), verbose = 0)))))
+
+    rnn_models[[paste(cell, n_layers)]] <- model
+    rnn_histories[[paste(cell, n_layers)]] <- history
+  }
+}
+rnn_time <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+
+# Parsimony rule: among networks within 0.002 of the best validation AUC, take the one with fewest parameters
+best_row <- rnn_results %>%
+  filter(val_auc >= max(val_auc) - 0.002) %>%
+  slice_min(parameters, n = 1, with_ties = FALSE)
+rnn_final <- rnn_models[[paste(best_row$cell, best_row$layers)]]
+```
+
+We used a recurrent neural network (RNN) reads the months in order and carries a hidden state $h_t$ that summarises the history so far, $h_t = f(h_{t-1}, x_t)$.We compared two gated cells. The LSTM (Hochreiter and Schmidhuber, 1997) has an input, a forget and an output gate plus a separate memory cell. The GRU (Cho et al., 2014) merges these into an update gate $ z_t$ and a reset gate $r_t$:
+
+$$z_t = \sigma(W_z x_t + U_z h_{t-1} + b_z), \quad r_t = \sigma(W_r x_t + U_r h_{t-1} + b_r),$$
+$$\tilde h_t = \tanh\{W_h x_t + r_t \odot (U_h h_{t-1}) + b_h\}, \quad h_t = z_t \odot h_{t-1} + (1 - z_t) \odot \tilde h_t.$$
+**Architecture.** The network has two inputs. The history branch reads the 6 $\times$ `r length(seq_vars)` sequence (status, late indicator, utilisation and log payment, April to September) through one to three stacked recurrent layers of 32 units. Utilisation of month $t-1$ and payment of month $t$ sit in consecutive steps, so the network can learn the share repaid itself. The profile branch passes the `r ncol(x_static)` static inputs through a dense layer of 16 units. The two are joined and passed through a dense layer of 16 units and a sigmoid output unit that gives $P(\text{default})$. To find the best depth, we compared 1, 2 and 3 recurrent layers for each cell (Table 7). We chose the network with the fewest parameters among those within 0.002 of the best validation AUC. This gave **a `r best_row$cell` with `r best_row$layers` recurrent layer`r if (best_row$layers > 1) "s" else ""`** (`r format(best_row$parameters, big.mark = ",")` parameters). Validation AUC hardly changed with depth or cell (`r sprintf("%.3f", min(rnn_results$val_auc))` to `r sprintf("%.3f", max(rnn_results$val_auc))`), so a single recurrent layer is enough for six months of history. The selected network is still deep. The history passes through the recurrent layer, unrolled over six steps, and then two dense hidden layers before the output.
+
+**Activation, loss and optimiser.** The recurrent cell gates use sigmoid activation, which keeps their values between 0 and 1, while the candidate state uses tanh. This gating mechanism helps gradients flow through time and reduces the vanishing gradient problem. The dense hidden layers use ReLU, while the output layer uses sigmoid with binary cross-entropy loss, which is the negative Bernoulli log-likelihood. Minimising this loss allows the model to estimate probabilities, which is what we need for our objective. We train using Adam with a learning rate of 0.001 and a batch size of 256. Adam adjusts the learning rate for each weight during training.
+
+**Regularisation.** Input dropout of 0.1 inside each recurrent layer and dropout of 0.2 before the output randomly remove inputs and units during training, so the network cannot rely on single paths. An L2 penalty ($10^{-4}$) shrinks the dense weights. We stop training on validation AUC (patience 10, best weights restored). Figure 5 shows the curves of the selected network. Both AUC and loss improve quickly in the first epochs and then flatten. The training curve lies below the validation curve because dropout is switched on while training and off while validating. Validation AUC peaked at epoch `r best_row$best_epoch`, and early stopping restored those weights. Measured without dropout, training and validation AUC are `r sprintf("%.3f", best_row$train_auc)` and `r sprintf("%.3f", best_row$val_auc)`, so the network does not overfit.
+
+```{r rnn-table}
+kable(rnn_results %>% rename(Cell = cell, `Recurrent layers` = layers, Parameters = parameters,
+                             `Best epoch` = best_epoch, `Training AUC` = train_auc, `Validation AUC` = val_auc),
+      booktabs = TRUE, digits = 3, format.args = list(big.mark = ","),
+      caption = "Recurrent network depth and cell selection on the validation set")
+```
+
+```{r rnn-curves, fig.cap = "Training and validation curves of the selected recurrent network", fig.height = 3}
+plot(rnn_histories[[paste(best_row$cell, best_row$layers)]], metrics = c("auc", "loss")) + theme_minimal(base_size = 10)
+```
+
+## (d) Model complexity, bias-variance trade-off and final specification
+
+```{r glmm-complexity, cache = TRUE, include=FALSE}
+# GLMM complexity: (1) static profile only, (2) add last month's state and amounts (pooled, no random effect),
+# (3) add the client random effect. All fitted on inner training clients and compared on validation clients.
+static_fit <- glm(y ~ log_limit + AGE + SEX + EDUCATION + MARRIAGE, data = pp_train %>% filter(month == 7),
+                  family = binomial)
+
+glmm_train_rows <- pp_train %>% filter(month == 7)
+glmm_train_prob <- predict(glmm_fit, newdata = glmm_train_rows, type = "response")   # uses fitted b_i
+
+glmm_complexity <- tibble(
+  model = "GLMM: model terms",
+  complexity = 1:3,
+  label = c("Static only", "+ lagged history", "+ random intercept"),
+  Training = c(roc_auc_vec(factor(glmm_train_rows$y, levels = c(1, 0)), predict(static_fit, type = "response")),
+               roc_auc_vec(factor(glmm_train_rows$y, levels = c(1, 0)), predict(pooled_fit, newdata = glmm_train_rows, type = "response")),
+               roc_auc_vec(factor(glmm_train_rows$y, levels = c(1, 0)), glmm_train_prob)),
+  Validation = c(roc_auc_vec(glmm_valid$default, predict(static_fit, newdata = glmm_valid, type = "response")),
+                 roc_auc_vec(glmm_valid$default, glmm_valid$pooled),
+                 roc_auc_vec(glmm_valid$default, glmm_valid$.pred_Yes)))
+glmm_complexity
+```
+
+```{r complexity-plot, fig.cap = "Training and validation AUC as model complexity increases", fig.height = 2.6}
+complexity_results <- bind_rows(
+  glmm_complexity %>% select(model, complexity, Training, Validation),
+  rnn_results %>% filter(cell == "GRU") %>%
+    transmute(model = "GRU: recurrent layers", complexity = layers, Training = train_auc, Validation = val_auc),
+  rnn_results %>% filter(cell == "LSTM") %>%
+    transmute(model = "LSTM: recurrent layers", complexity = layers, Training = train_auc, Validation = val_auc))
+
+complexity_results %>%
+  pivot_longer(c(Training, Validation), names_to = "set", values_to = "auc") %>%
+  ggplot(aes(complexity, auc, linetype = set)) +
+  geom_line() +
+  geom_point(size = 1) +
+  scale_x_continuous(breaks = 1:3) +
+  facet_wrap(~ model, scales = "free_y") +
+  labs(x = "Complexity", y = "AUC", linetype = NULL)
+```
+
+Each model has a complexity setting that trades bias against variance. We tuned every setting on training data only, using cross-validation or the inner validation set.
+
+- **GLMM.** Complexity grows as we add terms (Figure 6, left). The static profile alone underfits badly (validation AUC `r round(glmm_complexity$Validation[1], 3)`). Adding the lagged history removes most of that bias (`r round(glmm_complexity$Validation[2], 3)`). Adding the client random intercept raises validation AUC a little further to `r round(glmm_complexity$Validation[3], 3)`. Its training AUC (`r round(glmm_complexity$Training[3], 3)`) is much higher because, for training clients, $b_i$ was estimated using their own October outcome. This gap is not usable skill. It shows why a new client's $b_i$ must be estimated from the history only, as we do. The random effect costs one variance parameter, so it adds little variance, and its main value is to give correct standard errors for the fixed effects and a principled way to use the whole history.
+- **SVM.** $C$ and $\sigma$ together control flexibility. Large values of both give a wiggly boundary that overfits, and CV AUC falls as $C$ grows (Figure 4). The best setting is $C$ = `r signif(svm_best$cost, 3)` and $\sigma$ = `r signif(svm_best$rbf_sigma, 3)`. The heavy class overlap favours a small $C$, that is, a wide margin that tolerates many violations.
+- **Recurrent networks.** Each extra recurrent layer adds about `r format(round(mean(diff(rnn_results$parameters[rnn_results$cell == "GRU"])), -2), big.mark = ",")` parameters to the GRU, and an LSTM layer has about a third more weights than a GRU layer. Extra depth does not help (Figure 6). Neither training nor validation AUC improves with more layers, and both fall slightly at three layers. A single layer of 32 units already has enough capacity, so it is not underfitting, and the training-validation gap stays below 0.01 for every network, so none overfits badly. Deeper stacks only add variance and make the optimisation harder, and early stopping then halts them earlier. Performance is limited by the information in six months of history, not by network size.
+
+Table 8 gives the final specification of each model.
+
+```{r spec-table}
+spec_table <- tribble(
+  ~Model, ~`Final specification`,
+  "GLMM (random intercept)", paste0("Lagged state, months late, utilisation and share repaid, October-specific slopes, April state, profile; sigma_b = ",
+                                    round(sd_b, 2)),
+  "SVM (RBF)", paste0("C = ", signif(svm_best$cost, 3), ", sigma = ", signif(svm_best$rbf_sigma, 3), ", ",
+                      format(n_sv, big.mark = ","), " support vectors, ", ncol(bake(prep(svm_rec), new_data = NULL)) - 2, " trajectory features"),
+  "Recurrent network", paste0(best_row$cell, ", ", best_row$layers, " recurrent layer(s) of 32 units + dense 16 (profile) + dense 16, dropout, L2 0.0001, Adam, ",
+                              best_row$best_epoch, " epochs"))
+kable(spec_table, booktabs = TRUE, caption = "Final specification of each model")
+```
+
+# Validation and Comparison
+
+## (a) Training, validation and test strategy
+
+We held out a stratified 20% test set (`r format(nrow(test_data), big.mark = ",")` clients) and did not use it until the final comparison. Every split is made on clients, not on client-months. This matters for longitudinal data. If months of the same client appeared on both sides, the model would partly be tested on people it had already seen, and the estimate would be too optimistic.
+
+The SVM is tuned by stratified 5-fold cross-validation on a 5,000-client subsample because of its cost. Each fold holds whole clients, so it is a grouped cross-validation. The GLMM and the recurrent networks are fitted on an inner 80% of the training clients and checked on the other 20% (`r format(nrow(valid_inner), big.mark = ",")` clients). The networks need a validation set at every epoch for early stopping. The GLMM takes about `r round(glmm_time, 1)` minutes per fit, and the validation set is also where we test whether the random effect helps. Cross-validating these models would multiply the cost by five, with little benefit at this sample size. All scaling is learned on the clients used for fitting.
+
+**Decision threshold.** Since missing a defaulter costs more than a false alarm, we chose for each model the threshold that maximises the F2 score, which gives recall twice the weight of precision. Thresholds come from out-of-fold predictions for the SVM and validation predictions for the GLMM and the network. The test set was not used.
+
+```{r thresholds, include=FALSE}
+oof_preds <- bind_rows(
+  tibble(model = "GLMM", truth = glmm_valid$default, .pred_Yes = glmm_valid$.pred_Yes),
+  collect_predictions(svm_res, parameters = svm_best) %>%
+    transmute(model = "SVM (RBF)", truth = default, .pred_Yes),
+  tibble(model = "Recurrent network", truth = valid_inner$default,
+         .pred_Yes = as.vector(predict(rnn_final, list(x_seq[rows_valid, , ], x_static[rows_valid, ]), verbose = 0))))
+
+threshold_table <- oof_preds %>%
+  cross_join(tibble(threshold = seq(0.05, 0.80, by = 0.01))) %>%
+  group_by(model, threshold) %>%
+  summarise(recall = sum(.pred_Yes >= threshold & truth == "Yes") / sum(truth == "Yes"),
+            precision = sum(.pred_Yes >= threshold & truth == "Yes") / sum(.pred_Yes >= threshold),
+            .groups = "drop") %>%
+  mutate(f2 = 5 * precision * recall / (4 * precision + recall)) %>%
+  group_by(model) %>%
+  slice_max(f2, n = 1, with_ties = FALSE) %>%
+  ungroup()
+```
+
+## (b) Comparison on the held-out test set
+
+```{r test-preds}
+# glmm_test is in ID order, as are test_data and rows_test
+test_preds <- bind_rows(
+  tibble(model = "GLMM", truth = glmm_test$default, .pred_Yes = glmm_test$.pred_Yes),
+  tibble(model = "SVM (RBF)", truth = traj_test$default,
+         .pred_Yes = predict(svm_fit, traj_test, type = "prob")$.pred_Yes),
+  tibble(model = "Recurrent network", truth = test_data$default,
+         .pred_Yes = as.vector(predict(rnn_final, list(x_seq[rows_test, , ], x_static[rows_test, ]), verbose = 0))))
+
+# Prediction time for the test set (seconds)
+svm_pred_time <- system.time(predict(svm_fit, traj_test, type = "prob"))["elapsed"]
+rnn_pred_time <- system.time(predict(rnn_final, list(x_seq[rows_test, , ], x_static[rows_test, ]), verbose = 0))["elapsed"]
+
+# Share of test clients that the SVM puts on its plateau of almost equal probabilities
+svm_test_prob <- test_preds$.pred_Yes[test_preds$model == "SVM (RBF)"]
+svm_plateau <- mean(svm_test_prob > 0.14 & svm_test_prob < 0.17)
+
+# Paired bootstrap of the test set (same resampled clients for every model)
+set.seed(2026)
+boot_auc <- tibble()
+for (b in 1:500) {
+  idx <- sample(nrow(test_data), replace = TRUE)
+  boot_auc <- bind_rows(boot_auc, test_preds %>%
+                          group_by(model) %>%
+                          slice(idx) %>%
+                          summarise(auc = roc_auc_vec(truth, .pred_Yes)) %>%
+                          mutate(b = b))
+}
+
+boot_ci <- boot_auc %>%
+  group_by(model) %>%
+  summarise(`AUC 95% CI` = paste0(sprintf("%.3f", quantile(auc, 0.025)), " to ", sprintf("%.3f", quantile(auc, 0.975))))
+
+boot_diff <- boot_auc %>%
+  left_join(boot_auc %>% filter(model == "Recurrent network") %>% select(b, rnn_auc = auc), by = "b") %>%
+  filter(model != "Recurrent network") %>%
+  group_by(model) %>%
+  summarise(diff = mean(rnn_auc - auc), lower = quantile(rnn_auc - auc, 0.025),
+            upper = quantile(rnn_auc - auc, 0.975))
+
+time_table <- tibble(model = c("GLMM", "SVM (RBF)", "Recurrent network"),
+                     `Time (min)` = c(glmm_time, svm_time, rnn_time))
+
+test_table <- test_preds %>%
+  left_join(threshold_table %>% select(model, threshold), by = "model") %>%
+  group_by(model) %>%
+  summarise(AUC = roc_auc_vec(truth, .pred_Yes),
+            `PR-AUC` = pr_auc_vec(truth, .pred_Yes),
+            Brier = brier_class_vec(truth, .pred_Yes),
+            Threshold = first(threshold),
+            Recall = sum(.pred_Yes >= Threshold & truth == "Yes") / sum(truth == "Yes"),
+            Precision = sum(.pred_Yes >= Threshold & truth == "Yes") / sum(.pred_Yes >= Threshold)) %>%
+  mutate(F2 = 5 * Precision * Recall / (4 * Precision + Recall)) %>%
+  left_join(boot_ci, by = "model") %>%
+  left_join(time_table, by = "model") %>%
+  arrange(desc(AUC)) %>%
+  select(Model = model, AUC, `AUC 95% CI`, `PR-AUC`, Brier, Threshold, Recall, Precision, F2, `Time (min)`)
+
+kable(test_table, booktabs = TRUE, digits = 3,
+      caption = "Test set performance (thresholds chosen on training data; time covers tuning and final fit)")
+```
+
+```{r roc-pr, fig.cap = "ROC (left) and precision-recall (right) curves on the test set", fig.show = "hold", out.width = "49%", fig.width = 4, fig.height = 3.2}
+test_preds %>%
+  group_by(model) %>%
+  roc_curve(truth, .pred_Yes) %>%
+  autoplot() +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+test_preds %>%
+  group_by(model) %>%
+  pr_curve(truth, .pred_Yes) %>%
+  autoplot() +
+  geom_hline(yintercept = mean(test_data$default == "Yes"), linetype = 2) +
+  theme(legend.position = "bottom", legend.title = element_blank())
+```
+
+```{r final-model, include=FALSE}
+final_name <- "Recurrent network"
+final_threshold <- threshold_table$threshold[threshold_table$model == final_name]
+final_preds <- test_preds %>%
+  filter(model == final_name) %>%
+  mutate(pred_class = factor(if_else(.pred_Yes >= final_threshold, "Yes", "No"), levels = c("Yes", "No")))
+rnn_test_auc <- test_table$AUC[test_table$Model == final_name]
+glmm_diff <- boot_diff %>% filter(model == "GLMM")
+svm_diff <- boot_diff %>% filter(model == "SVM (RBF)")
+```
+
+Table 9 and Figure 7 compare the three models on the test set. All three rank clients far above chance. The dashed line in the precision-recall plot is the base rate (`r round(100 * mean(test_data$default == "Yes"), 1)`%), the precision of a random classifier.
+
+**Final model.** We selected the **recurrent network (`r best_row$cell`)**. It has the highest AUC and PR-AUC and the lowest Brier score. Its paired bootstrap advantage over the GLMM is `r round(glmm_diff$diff, 3)` (95% CI `r round(glmm_diff$lower, 3)` to `r round(glmm_diff$upper, 3)`) and over the SVM `r round(svm_diff$diff, 3)` (95% CI `r round(svm_diff$lower, 3)` to `r round(svm_diff$upper, 3)`). `r if (glmm_diff$lower > 0 & svm_diff$lower > 0) "Both intervals exclude zero, so the lead of the network is small but real." else "At least one interval includes zero, so the lead of the network is not clear-cut."` The network reads the raw sequence and learns its own summaries of the history, while the GLMM only looks one month back plus a single client effect, and the SVM depends on the summaries we chose by hand. The SVM is clearly weakest. Its small $C$ gives a very wide margin, so most clients fall inside it, and Platt scaling gives `r round(100 * svm_plateau, 0)`% of test clients almost the same probability (14 to 17%). It separates the clearly risky clients but ranks the large middle group poorly. Its test AUC is also below its CV AUC (`r sprintf("%.3f", svm_cv_auc)`), partly because the CV used only 5,000 clients.
+
+**Generalisation.** The test AUC of the network (`r round(rnn_test_auc, 3)`) is close to its validation AUC (`r round(best_row$val_auc, 3)`), so selecting the depth did not overfit the validation set. Because no test client was seen during training, this estimate should hold for new clients from the same population. At the F2 threshold of `r final_threshold`, the model catches `r round(100 * test_table$Recall[test_table$Model == final_name], 0)`% of defaulters (Table 10) and flags `r round(100 * mean(final_preds$pred_class == "Yes"), 0)`% of clients for review. The cost is lower precision, which suits a lender who would rather review a false alarm than miss a default. Figure 8 shows that predicted probabilities lie close to the diagonal across deciles, so the probabilities can be used directly for pricing or limit decisions.
+
+**Computational cost.** The GLMM fit takes about `r round(glmm_time, 1)` minutes, because the likelihood integrates over `r format(nrow(train_inner), big.mark = ",")` client random effects, and prediction is a few matrix operations. The SVM took `r round(svm_time, 1)` minutes, but only because it was tuned on a 5,000-client subsample. Its cost grows faster than linearly with $n$, and it is the slowest to predict (`r round(svm_pred_time, 1)` seconds for the test set, against `r round(rnn_pred_time, 1)` seconds for the network), because each client is compared with `r format(n_sv, big.mark = ",")` support vectors. The six recurrent networks took the longest in total (`r round(rnn_time, 1)` minutes, but the selected network trains in under a minute. The network needs a Python backend for training, but for the app we avoid this by running the trained network in plain R (Section 5).
+
+```{r conf-mat}
+conf <- conf_mat(final_preds, truth = truth, estimate = pred_class)
+kable(as.data.frame.matrix(conf$table), booktabs = TRUE,
+      caption = paste0(final_name, " confusion matrix on the test set (rows predicted, columns actual), threshold ", final_threshold))
+```
+
+```{r calibration, fig.cap = "Calibration of the recurrent network on the test set (deciles of predicted probability)", fig.height = 2.6, fig.width = 3.3, out.width = "45%"}
+final_preds %>%
+  mutate(bin = ntile(.pred_Yes, 10)) %>%
+  group_by(bin) %>%
+  summarise(predicted = mean(.pred_Yes), observed = mean(truth == "Yes")) %>%
+  ggplot(aes(predicted, observed)) +
+  geom_abline(linetype = 2, colour = "grey50") +
+  geom_line() +
+  geom_point() +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Mean predicted probability", y = "Observed default rate")
+```
+
+# Interpretation and Limitations
+
+## (a) Interpretation of the final model
+
+```{r importance, include=FALSE}
+# Permutation importance on the test set: shuffle one input across clients and measure the drop in AUC.
+# For a monthly variable the whole six-month sequence is shuffled together, so the client's history is broken
+# but its time pattern is kept. For a month, all four inputs of that month are shuffled together.
+x_seq_test <- x_seq[rows_test, , ]
+x_static_test <- x_static[rows_test, ]
+base_auc <- roc_auc_vec(test_data$default, as.vector(predict(rnn_final, list(x_seq_test, x_static_test), verbose = 0)))
+
+static_groups <- list(`Credit limit` = "LIMIT_BAL", Age = "AGE",
+                      Sex = grep("^SEX", colnames(x_static), value = TRUE),
+                      Education = grep("^EDUCATION", colnames(x_static), value = TRUE),
+                      Marriage = grep("^MARRIAGE", colnames(x_static), value = TRUE))
+seq_labels <- c(status = "Status (history)", late = "Late indicator (history)",
+                util = "Utilisation (history)", log_paid = "Payment (history)")
+
+set.seed(2026)
+importance <- tibble()
+for (r in 1:5) {
+  shuffle <- sample(nrow(x_seq_test))
+  # monthly variables
+  for (j in 1:length(seq_vars)) {
+    x_perm <- x_seq_test
+    x_perm[, , j] <- x_seq_test[shuffle, , j]
+    auc <- roc_auc_vec(test_data$default, as.vector(predict(rnn_final, list(x_perm, x_static_test), verbose = 0)))
+    importance <- bind_rows(importance, tibble(type = "Input", feature = seq_labels[seq_vars[j]], drop = base_auc - auc))
+  }
+  # static variables
+  for (g in names(static_groups)) {
+    s_perm <- x_static_test
+    s_perm[, static_groups[[g]]] <- x_static_test[shuffle, static_groups[[g]]]
+    auc <- roc_auc_vec(test_data$default, as.vector(predict(rnn_final, list(x_seq_test, s_perm), verbose = 0)))
+    importance <- bind_rows(importance, tibble(type = "Input", feature = g, drop = base_auc - auc))
+  }
+  # months
+  for (m in 1:6) {
+    x_perm <- x_seq_test
+    x_perm[, m, ] <- x_seq_test[shuffle, m, ]
+    auc <- roc_auc_vec(test_data$default, as.vector(predict(rnn_final, list(x_perm, x_static_test), verbose = 0)))
+    importance <- bind_rows(importance, tibble(type = "Month", feature = levels(panel$month_name)[m], drop = base_auc - auc))
+  }
+}
+
+importance_summary <- importance %>%
+  group_by(type, feature) %>%
+  summarise(drop = mean(drop), .groups = "drop")
+```
+
+```{r importance-plot, fig.cap = "Recurrent network: drop in test AUC when an input (left) or a month (right) is permuted", fig.height = 2.6}
+importance_summary %>%
+  mutate(feature = factor(feature, levels = c(rev(levels(panel$month_name)),
+                                              importance_summary %>% filter(type == "Input") %>% arrange(drop) %>% pull(feature)))) %>%
+  ggplot(aes(drop, feature)) +
+  geom_col(fill = "grey40") +
+  facet_wrap(~ type, scales = "free_y") +
+  labs(x = "Mean drop in AUC", y = NULL)
+```
+
+```{r example-paths}
+# Two example histories that end in the same September state: revolving credit (status 0)
+# One client improved from late to revolving, the other worsened from paid in full to revolving.
+example_clients <- tibble(
+  path = c("Improving: late, then revolving", "Worsening: paid in full, then revolving", "Always revolving"),
+  s1 = c(2, -1, 0), s2 = c(2, -1, 0), s3 = c(2, -1, 0), s4 = c(0, -1, 0), s5 = c(0, 0, 0), s6 = c(0, 0, 0))
+
+example_seq <- array(0, dim = c(3, 6, 4))
+for (k in 1:3) {
+  status_path <- unlist(example_clients[k, paste0("s", 1:6)])
+  example_seq[k, , 1] <- (status_path - seq_scale$status_m) / seq_scale$status_s
+  example_seq[k, , 2] <- (as.numeric(status_path >= 1) - seq_scale$late_m) / seq_scale$late_s
+  example_seq[k, , 3] <- (0.5 - seq_scale$util_m) / seq_scale$util_s           # utilisation 50% every month
+  example_seq[k, , 4] <- (log1p(2000) - seq_scale$log_paid_m) / seq_scale$log_paid_s   # NT$2,000 paid every month
+}
+# a typical profile: the median static input of the training clients
+example_static <- matrix(apply(x_static[rows_train, ], 2, median), nrow = 3, ncol = ncol(x_static), byrow = TRUE)
+example_clients$prob <- as.vector(predict(rnn_final, list(example_seq, example_static), verbose = 0))
+kable(example_clients %>% transmute(History = path, `Statuses Apr to Sep` = paste(s1, s2, s3, s4, s5, s6),
+                                    `P(default)` = prob),
+      booktabs = TRUE, digits = 3, caption = "Network predictions for three histories that end in the same September state")
+```
+
+A recurrent network has no coefficients, so we use permutation importance, a model-agnostic method that suits it (Fisher et al., 2019). We shuffle one input across test clients and measure how much the AUC falls. For a monthly variable we shuffle the whole six-month sequence together, and for a month we shuffle all inputs of that month together (Figure 9).
+
+Repayment history dominates. Shuffling the status sequence lowers the AUC by `r round(importance_summary$drop[importance_summary$feature == "Status (history)"], 3)`, and the late indicator and payment history follow closely. Status and the late indicator carry overlapping information, so each one's importance is understated when the other is left intact. Credit limit and utilisation matter less, and the demographics contribute almost nothing. Across months, September matters most by far (a drop of `r round(importance_summary$drop[importance_summary$feature == "Sep"], 3)`). July and August still lower the AUC when shuffled, so the network uses the recent history and not only the last month, while April and May add little.
+
+Table 11 shows what this means. Three clients have the same profile, utilisation and payments, and are all revolving in September. The network gives the client who recovered from two months late a risk of `r round(100 * example_clients$prob[1], 0)`%, against `r round(100 * example_clients$prob[2], 0)`% for one who used to pay in full and `r round(100 * example_clients$prob[3], 0)`% for one who always revolved. A model that sees only September would give all three the same risk. These are predictive associations, not causal effects. The GLMM gives the same message in a transparent form (Table 6). Being two months late last month multiplies the odds of being late again about `r round(or_late2, 0)`-fold, and a stable client effect with SD `r round(sd_b, 2)` on the log-odds scale remains on top of that.
+
+**Interpretability of the SVM and the network.** The GLMM is the most transparent model. Each fixed effect is a log odds ratio conditional on the client effect, and $\sigma_b$ measures how much clients differ beyond their observed history. The RBF SVM has no coefficients, and its decision depends on similarities to thousands of support vectors in an infinite-dimensional feature space. It can only be explained with approximate post-hoc methods such as permutation importance. Its inputs are at least named summaries we built, such as "months since last delay". The recurrent network is the hardest to interprete. It spreads each month's influence over gates and hidden states, so we also need post-hoc methods. For lenders who must explain decisions to clients or regulators this matters.
+
+## (b) Limitations, assumptions and possible biases
+
+```{r fairness, include=FALSE}
+fair_table <- final_preds %>%
+  mutate(SEX = test_data$SEX) %>%
+  group_by(SEX) %>%
+  summarise(recall = sum(pred_class == "Yes" & truth == "Yes") / sum(truth == "Yes"),
+            flagged = mean(pred_class == "Yes"))
+```
+
+- **Time and place.** The data come from one Taiwanese bank in 2005, during a credit card debt crisis in Taiwan. Default rates and repayment behaviour may have changed and may differ in other markets, including Uganda. The model assumes future clients behave like the training clients, so it needs recalibration and monitoring before practical use.
+- **Short history and coding.** Each client has only six months, so the GLMM estimates each client effect from four outcomes and shrinks it strongly. Status 1 appears almost only in September, which suggests a change in coding. We absorb it with month effects and a late indicator, but cannot fully correct it. The meaning of codes -2 and 0 comes from informal sources.
+- **Model assumptions.** The GLMM assumes a normal random intercept, linear effects on the log-odds and only one month of direct dependence. It also treats October default and monthly lateness as related events with their own slopes, which is an assumption. The network assumes the same update rule applies in every month. All models assume clients are independent, so an economic shock that hits many clients at once is not modelled.
+- **One outcome per client.** We predict default at a single time point. Clients who default earlier are not in a separate state, and there is no information on when after October a client defaults. A survival or joint model would need longer follow-up.
+- **Fairness.** `SEX`, `AGE` and `MARRIAGE` are protected characteristics in many lending laws. In our test set the model flags `r round(100 * fair_table$flagged[fair_table$SEX == "Male"], 0)`% of men and `r round(100 * fair_table$flagged[fair_table$SEX == "Female"], 0)`% of women, with recall of `r round(fair_table$recall[fair_table$SEX == "Male"], 2)` and `r round(fair_table$recall[fair_table$SEX == "Female"], 2)`. In practice these variables should be removed or tested for disparate impact. The credit limit also reflects the bank's earlier decisions, so the model may repeat past lending biases.
+- **Threshold and SVM tuning.** The F2 threshold assumes a missed defaulter costs more than a false alarm. A lender with real cost estimates should use them instead. We tuned the SVM on a subsample, which may put it at a slight disadvantage.
+
+# Deployment
+
+## (a) Saving the models and their preprocessing
+
+```{r save-model, echo = TRUE}
+dir.create("app", showWarnings = FALSE)
+
+# GLMM: fixed effects, random-effect variance and the scaling constants
+# (the app runs the dynamic prediction in R)
+saveRDS(list(beta = glmm_beta, sigma2_b = sigma2_b, scale = glmm_scale),
+        "app/glmm_model.rds")
+
+# SVM: the workflow holds the fitted model and its full preprocessing recipe
+saveRDS(svm_fit, "app/svm_model.rds")
+
+# Recurrent network: scaling constants, static recipe and trained weights
+# of each named layer, so the app needs no Python
+rnn_weights <- list()
+layer_names <- c(paste0("recurrent_", 1:best_row$layers), "profile_dense", "joint_dense", "output")
+for (nm in layer_names) {
+  rnn_weights[[nm]] <- get_weights(get_layer(rnn_final, nm))
+}
+saveRDS(list(seq_scale = seq_scale, seq_vars = seq_vars, static_rec = static_rec,
+             cell = best_row$cell, layers = best_row$layers, weights = rnn_weights),
+        "app/rnn_model.rds")
+
+# Thresholds (chosen on training data), the final model's name
+# and the unseen test clients in the raw format
+saveRDS(list(thresholds = threshold_table %>% select(model, threshold), final = final_name),
+        "app/settings.rds")
+test_clients <- raw_data %>%
+  filter(ID %in% test_data$ID) %>%
+  mutate(default = as.character(default))
+write_csv(test_clients, "app/test_clients.csv")
+```
+
+A new client arrives as one row in the raw format: the profile and six months of status, bill and payment. Each model needs the same preprocessing it was trained with, so we save the learned constants with every model. For the GLMM we save the fixed effects, $\hat\sigma_b^2$ and the training means and SDs. The app rebuilds the person-period rows, computes the client's $\hat b_i$ from June to September and predicts October. The SVM is a tidymodels workflow, so one `.rds` file holds the trajectory recipe and the model. For the network we save the monthly scaling constants, the prepped static recipe and the trained weights. Once trained, a `r best_row$cell` is a fixed sequence of matrix operations (the equations in 2(c)), so the app runs it in plain R and the server needs no TensorFlow. The undocumented `EDUCATION` and `MARRIAGE` codes are the only step outside the saved objects, and the app offers only valid categories.
+
+## (b) Interactive application
+
+We built an R Shiny application (`app/app.R`). The user enters a client's credit limit, demographics and a six-month history (status, bill and payment for each month from April to September). The app returns the probability of default from all three models side by side, each with its own risk decision, with the final model highlighted. It also plots the entered history, so the user sees the trajectory behind the score. A batch tab accepts a CSV file of clients in the raw format and returns a downloadable file with all three probabilities.
+
+**Public URL:** <https://q5rtpm-kuzira-cynthia.shinyapps.io/credit-default-risk-long/>
+
+## (c) The application on unseen observations
+
+```{r deploy-check}
+# Reload everything from disk, as the app does
+glmm_app <- readRDS("app/glmm_model.rds")
+svm_app  <- readRDS("app/svm_model.rds")
+rnn_app  <- readRDS("app/rnn_model.rds")
+
+set.seed(7)
+new_clients <- read_csv("app/test_clients.csv", show_col_types = FALSE) %>% slice_sample(n = 6)
+
+# Recoding as in 1(d)
+new_credit <- new_clients %>%
+  mutate(EDUCATION = if_else(EDUCATION %in% c(0, 4, 5, 6), 4, EDUCATION),
+         MARRIAGE  = if_else(MARRIAGE == 0, 3, MARRIAGE),
+         SEX       = factor(SEX, levels = c(1, 2), labels = c("Male", "Female")),
+         EDUCATION = factor(EDUCATION, levels = 1:4, labels = c("Graduate school", "University", "High school", "Other")),
+         MARRIAGE  = factor(MARRIAGE, levels = 1:3, labels = c("Married", "Single", "Other"))) %>%
+  arrange(ID)
+
+# Monthly inputs in month order (April first)
+status_m <- as.matrix(new_credit[, c("PAY_6", "PAY_5", "PAY_4", "PAY_3", "PAY_2", "PAY_1")])
+bill_m   <- as.matrix(new_credit[, c("BILL_AMT6", "BILL_AMT5", "BILL_AMT4", "BILL_AMT3", "BILL_AMT2", "BILL_AMT1")])
+paid_m   <- as.matrix(new_credit[, c("PAY_AMT6", "PAY_AMT5", "PAY_AMT4", "PAY_AMT3", "PAY_AMT2", "PAY_AMT1")])
+
+# Recurrent network forward pass in plain R (GRU equations from 2(c); Keras stores the gates in the order z, r, h)
+w <- rnn_app$weights
+x_new <- array(0, dim = c(nrow(new_credit), 6, 4))
+x_new[, , 1] <- (status_m - rnn_app$seq_scale$status_m) / rnn_app$seq_scale$status_s
+x_new[, , 2] <- ((status_m >= 1) - rnn_app$seq_scale$late_m) / rnn_app$seq_scale$late_s
+x_new[, , 3] <- (bill_m / new_credit$LIMIT_BAL - rnn_app$seq_scale$util_m) / rnn_app$seq_scale$util_s
+x_new[, , 4] <- (log1p(paid_m) - rnn_app$seq_scale$log_paid_m) / rnn_app$seq_scale$log_paid_s
+s_new <- bake(rnn_app$static_rec, new_data = new_credit, all_predictors(), composition = "matrix")
+
+units <- 32
+layer_input <- x_new
+for (k in 1:rnn_app$layers) {
+  W <- w[[paste0("recurrent_", k)]][[1]]      # input kernel
+  U <- w[[paste0("recurrent_", k)]][[2]]      # recurrent kernel
+  bias <- w[[paste0("recurrent_", k)]][[3]]   # bias, one row for the input part and one for the recurrent part
+  h <- matrix(0, nrow(new_credit), units)
+  h_all <- array(0, dim = c(nrow(new_credit), 6, units))
+  for (t in 1:6) {
+    xw <- sweep(layer_input[, t, ] %*% W, 2, bias[1, ], "+")
+    hu <- sweep(h %*% U, 2, bias[2, ], "+")
+    z <- plogis(xw[, 1:units] + hu[, 1:units])
+    r <- plogis(xw[, units + 1:units] + hu[, units + 1:units])
+    h_tilde <- tanh(xw[, 2 * units + 1:units] + r * hu[, 2 * units + 1:units])
+    h <- z * h + (1 - z) * h_tilde
+    h_all[, t, ] <- h
+  }
+  layer_input <- h_all
+}
+s_hidden <- pmax(sweep(s_new %*% w$profile_dense[[1]], 2, w$profile_dense[[2]], "+"), 0)       # profile dense + ReLU
+joint <- pmax(sweep(cbind(h, s_hidden) %*% w$joint_dense[[1]], 2, w$joint_dense[[2]], "+"), 0)  # joint dense + ReLU
+rnn_r_prob <- as.vector(plogis(joint %*% w$output[[1]] + as.numeric(w$output[[2]])))            # sigmoid output
+
+# Check that the R forward pass reproduces Keras
+keras_prob <- as.vector(predict(rnn_final, list(x_seq[match(new_credit$ID, seq_ids), , ], x_static[match(new_credit$ID, seq_ids), ]), verbose = 0))
+max_diff <- max(abs(rnn_r_prob - keras_prob))
+
+# GLMM dynamic prediction from the raw history, with the saved constants
+util_m <- bill_m / new_credit$LIMIT_BAL
+ratio_m <- cbind(NA, ifelse(bill_m[, 1:5] > 0, pmin(paid_m[, 2:6] / bill_m[, 1:5], 2), 1))
+beta <- glmm_app$beta
+eta_m <- matrix(0, nrow(new_credit), 5)     # columns: outcomes in Jun, Jul, Aug, Sep, Oct
+for (t in 3:7) {
+  prev <- t - 1
+  is_oct <- as.numeric(t == 7)
+  lag_rev <- as.numeric(status_m[, prev] == 0)
+  lag_lat <- as.numeric(status_m[, prev] >= 1)
+  lag_sev <- pmax(status_m[, prev], 0)
+  lag_u <- (util_m[, prev] - glmm_app$scale$util_m) / glmm_app$scale$util_s
+  lag_r <- (ratio_m[, prev] - glmm_app$scale$ratio_m) / glmm_app$scale$ratio_s
+  eta_m[, t - 2] <- beta["(Intercept)"] +
+    if (t > 3) beta[paste0("occasion", c("Jul", "Aug", "Sep", "Oct")[t - 3])] else 0
+  eta_m[, t - 2] <- eta_m[, t - 2] +
+    beta["lag_revolving"] * lag_rev + beta["lag_late"] * lag_lat + beta["lag_sev"] * lag_sev +
+    beta["lag_util"] * lag_u + beta["lag_ratio"] * lag_r +
+    is_oct * (beta["lag_revolving:oct"] * lag_rev + beta["lag_late:oct"] * lag_lat + beta["lag_sev:oct"] * lag_sev +
+              beta["lag_util:oct"] * lag_u + beta["lag_ratio:oct"] * lag_r) +
+    beta["init_late"] * as.numeric(status_m[, 1] >= 1) +
+    beta["log_limit"] * (log(new_credit$LIMIT_BAL) - glmm_app$scale$limit_m) / glmm_app$scale$limit_s +
+    beta["AGE"] * (new_credit$AGE - glmm_app$scale$age_m) / glmm_app$scale$age_s +
+    beta["SEXFemale"] * (new_credit$SEX == "Female") +
+    beta["EDUCATIONUniversity"] * (new_credit$EDUCATION == "University") +
+    beta["EDUCATIONHigh school"] * (new_credit$EDUCATION == "High school") +
+    beta["EDUCATIONOther"] * (new_credit$EDUCATION == "Other") +
+    beta["MARRIAGESingle"] * (new_credit$MARRIAGE == "Single") +
+    beta["MARRIAGEOther"] * (new_credit$MARRIAGE == "Other")
+}
+y_m <- (status_m[, 3:6] >= 1) * 1
+b_new <- rep(0, nrow(new_credit))
+for (iter in 1:25) {
+  p <- plogis(eta_m[, 1:4] + b_new)
+  info <- rowSums(p * (1 - p)) + 1 / glmm_app$sigma2_b
+  b_new <- b_new + (rowSums(y_m - p) - b_new / glmm_app$sigma2_b) / info
+}
+glmm_r_prob <- plogis((eta_m[, 5] + b_new) / sqrt(1 + pi^2 / info / 8))
+glmm_diff_app <- max(abs(glmm_r_prob - glmm_new$.pred_Yes[match(new_credit$ID, glmm_new$ID)]))
+
+new_traj <- trajectory %>% filter(ID %in% new_credit$ID) %>% arrange(ID)
+
+deploy_check <- tibble(
+  Client = new_credit$ID,
+  Actual = new_credit$default,
+  GLMM = glmm_r_prob,
+  SVM = predict(svm_app, new_traj, type = "prob")$.pred_Yes,
+  `Recurrent network` = rnn_r_prob)
+kable(deploy_check, booktabs = TRUE, digits = 3,
+      caption = "Default probabilities from the reloaded models for six test clients not used in fitting")
+```
+
+Table 12 shows that the saved models, reloaded from disk, score raw test clients that played no part in fitting or tuning. The plain-R network reproduces the Keras predictions to within `r signif(max_diff, 2)`, and the plain-R GLMM reproduces the fitted model to within `r signif(glmm_diff_app, 2)`. This confirms that the app runs the trained models. The app's "Load a random test client" button repeats this check interactively. It fills the form with a held-out client, returns all three predictions and shows the true outcome. If the hosted app is unavailable, it can be run locally from the repository with `shiny::runApp("app")`.
+
+# Report and Code
+
+**Code repository:** https://github.com/CynthiaKuzira/Statistical_learning_defualtprediction_exam
+
+**Data source.** Yeh, I-C. (2009). *Default of Credit Card Clients* [Dataset]. UCI Machine Learning Repository. https://doi.org/10.24432/C55S3H
+
+**Software and tools.** R (R Core Team), with the packages tidyverse, tidymodels (rsample, recipes, parsnip, tune, dials, yardstick, workflows), glmmTMB, kernlab, keras3 with the TensorFlow backend, knitr, shiny and rsconnect. The app is hosted on shinyapps.io.
+
+**AI assistance.** We used Claude to help decide the best dataset we could use for both svm and deep neural network and to get the code for the deep neural network since we were doing it for the first time. We also used it to make some decisions where we were unsure and to correct any of our code that was not working out.
+
+**Declaration.** We declare that this report is our own work, and that all data sources, software and tools used, including AI assistance, are acknowledged above.
+
+| Name | Signature | Date |
+|:-----|:----------|:-----|
+| Nabayima Fatuma | | |
+| Kuzira Cynthia | | |
+
+**Statement of contributions.** Nabayima Fatuma contributed to probem formualtion and  neural network implementation, model interpretation, and report preparation.
+Kuzira Cynthia contributed to data preparation, exploratoy data analysis, contributed to model tuning, model interpretation, deployment. Both members contributed to reviewing the
+analysis, interpreting the results and editing the final report.
+
+
+# References {-}
+
+Brooks, M. E., Kristensen, K., van Benthem, K. J., Magnusson, A., Berg, C. W., Nielsen, A., Skaug, H. J., Maechler, M. and Bolker, B. M. (2017). glmmTMB balances speed and flexibility among packages for zero-inflated generalized linear mixed modeling. *The R Journal*, 9(2), 378-400.
+
+Cho, K., van Merrienboer, B., Gulcehre, C., Bahdanau, D., Bougares, F., Schwenk, H. and Bengio, Y. (2014). Learning phrase representations using RNN encoder-decoder for statistical machine translation. *Proceedings of EMNLP 2014*, 1724-1734.
+
+Chung, J., Gulcehre, C., Cho, K. and Bengio, Y. (2014). Empirical evaluation of gated recurrent neural networks on sequence modeling. *arXiv preprint* arXiv:1412.3555.
+
+Cortes, C. and Vapnik, V. (1995). Support-vector networks. *Machine Learning*, 20(3), 273-297.
+
+Fisher, A., Rudin, C. and Dominici, F. (2019). All models are wrong, but many are useful: Learning a variable's importance by studying an entire class of prediction models simultaneously. *Journal of Machine Learning Research*, 20(177), 1-81.
+
+Fitzmaurice, G. M., Laird, N. M. and Ware, J. H. (2011). *Applied Longitudinal Analysis* (2nd ed.). Wiley.
+
+Goodfellow, I., Bengio, Y. and Courville, A. (2016). *Deep Learning*. MIT Press.
+
+Hochreiter, S. and Schmidhuber, J. (1997). Long short-term memory. *Neural Computation*, 9(8), 1735-1780.
+
+James, G., Witten, D., Hastie, T. and Tibshirani, R. (2021). *An Introduction to Statistical Learning with Applications in R* (2nd ed.). Springer.
+
+Kingma, D. P. and Ba, J. (2015). Adam: A method for stochastic optimization. *International Conference on Learning Representations*.
+
+Kuhn, M. and Silge, J. (2022). *Tidy Modeling with R*. O'Reilly.
+
+Platt, J. (1999). Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods. *Advances in Large Margin Classifiers*, 61-74.
+
+Rizopoulos, D. (2011). Dynamic predictions and prospective accuracy in joint models for longitudinal and time-to-event data. *Biometrics*, 67(3), 819-829.
+
+Saito, T. and Rehmsmeier, M. (2015). The precision-recall plot is more informative than the ROC plot when evaluating binary classifiers on imbalanced datasets. *PLOS ONE*, 10(3), e0118432.
+
+Srivastava, N., Hinton, G., Krizhevsky, A., Sutskever, I. and Salakhutdinov, R. (2014). Dropout: A simple way to prevent neural networks from overfitting. *Journal of Machine Learning Research*, 15, 1929-1958.
+
+Wooldridge, J. M. (2005). Simple solutions to the initial conditions problem in dynamic, nonlinear panel data models with unobserved heterogeneity. *Journal of Applied Econometrics*, 20(1), 39-54.
+
+Yeh, I-C. and Lien, C-H. (2009). The comparisons of data mining techniques for the predictive accuracy of probability of default of credit card clients. *Expert Systems with Applications*, 36(2), 2473-2480.
+
+\newpage
+
+# Annex: Screenshots of the deployed app {-}
+
+```{r app-screenshot-1, eval = file.exists("app_image.png"), fig.cap = "The deployed app scoring a held-out test client from its six-month history", out.width = "90%"}
+knitr::include_graphics("app_image.png")
+```
+
+```{r app-screenshot-2, eval = file.exists("app_image2.png"), fig.cap = "The deployed app: batch scoring of a CSV file", out.width = "90%"}
+knitr::include_graphics("app_image2.png")
+```
+
+\newpage
+
+# Appendix A: R code for the analysis {-}
+
+```{r ref.label = setdiff(knitr::all_labels(), c("app-code", "app-screenshot-1", "app-screenshot-2")), echo = TRUE, eval = FALSE}
+```
+
+\newpage
+
+# Appendix B: Shiny app code (app/app.R) {-}
+
+```{r app-code, file = "app/app.R", echo = TRUE, eval = FALSE}
+```
+
